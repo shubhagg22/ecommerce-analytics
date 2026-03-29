@@ -1,0 +1,49 @@
+name: CD — Deploy to minikube (self-hosted)
+
+on:
+  push:
+    branches: [main]
+
+# Requires a self-hosted GitHub Actions runner on the same machine as minikube.
+# Setup: https://docs.github.com/en/actions/hosting-your-own-runners
+jobs:
+
+  deploy:
+    name: Build & deploy to minikube
+    runs-on: self-hosted
+    needs: []   # runs independently — assumes CI passed on the PR
+
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Point Docker at minikube daemon
+        run: |
+          eval $(minikube docker-env)
+          echo "DOCKER_HOST=$DOCKER_HOST" >> $GITHUB_ENV
+          echo "DOCKER_TLS_VERIFY=$DOCKER_TLS_VERIFY" >> $GITHUB_ENV
+          echo "DOCKER_CERT_PATH=$DOCKER_CERT_PATH" >> $GITHUB_ENV
+
+      - name: Build backend image
+        run: docker build -t ecommerce-django:latest ./backend
+
+      - name: Build frontend image
+        run: docker build -t ecommerce-frontend:latest ./frontend
+
+      - name: Apply K8s manifests
+        run: kubectl apply -f k8s/
+
+      - name: Restart deployments to pick up new images
+        run: |
+          kubectl rollout restart deployment/django -n ecommerce
+          kubectl rollout restart deployment/celery-worker -n ecommerce
+          kubectl rollout restart deployment/frontend -n ecommerce
+
+      - name: Wait for rollout
+        run: |
+          kubectl rollout status deployment/django -n ecommerce --timeout=120s
+          kubectl rollout status deployment/frontend -n ecommerce --timeout=120s
+
+      - name: Run post-deploy migrations
+        run: |
+          POD=$(kubectl get pod -n ecommerce -l app=django -o jsonpath='{.items[0].metadata.name}')
+          kubectl exec -n ecommerce $POD -- python manage.py migrate --noinput
